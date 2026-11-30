@@ -536,8 +536,10 @@ function isCjkPunctuation(charCode) {
   }
 
   return (
-    (charCode >= 0x3000 && charCode <= 0x303F) ||  // CJK 标点符号（。、，；：！？等）
-    (charCode >= 0xFF01 && charCode <= 0xFF0F) ||  // 全角标点（！＂＃等）
+    (charCode >= 0x2010 && charCode <= 0x2027) ||  // 中文弯引号 “ ” ‘ ’、破折号 —、省略号 … 等通用标点
+    (charCode >= 0x2030 && charCode <= 0x205E) ||  // 千分号、参考号等标点
+    (charCode >= 0x3000 && charCode <= 0x303F) ||  // CJK 标点符号（。、，；：！？《》「」【】等）
+    (charCode >= 0xFF01 && charCode <= 0xFF0F) ||  // 全角标点（！＂＃（）等）
     (charCode >= 0xFF1A && charCode <= 0xFF20) ||  // 全角标点（：；等）
     (charCode >= 0xFF3B && charCode <= 0xFF40) ||  // 全角标点（［＼等）
     (charCode >= 0xFF5B && charCode <= 0xFF65) ||  // 全角标点（｛｜等）
@@ -555,12 +557,21 @@ function withTimeout(promise, ms, message = '操作超时') {
 
 const editorApp = createApp({
   data() {
+    // 静态外壳接管：Vue 挂载时会把 #app 容器现有的子节点（原生 textarea）
+    // 整体替换掉，所以内容必须在这里——替换真正发生之前——读出来塞进初始数据。
+    // window.__shellTextarea 是 index.html 里紧跟 textarea 后面那段内联脚本埋的引用；
+    // textarea.value 是表单元素自带的状态，即使节点马上要被摘出 DOM，此刻读取
+    // 仍然是准的（跟 activeElement 那种依赖节点还在文档树里的状态不一样——
+    // wasFocused/光标位置那部分挪到本文件最后 mount() 调用前去读了，原因见那里的注释）。
+    const shellValue = (window.__shellTextarea && window.__shellTextarea.value) || '';
     return {
-      markdownInput: '',
+      markdownInput: shellValue,
       renderedContent: '',
       currentStyle: 'wechat-default',
       copySuccess: false,
       starredStyles: [],
+      includeGif: true,  // 复制时是否包含 GIF（默认包含；关闭则替换为占位提示）
+      hasGif: false,     // 当前内容是否含 GIF（仅此时显示「含 GIF」开关）
       toast: {
         show: false,
         message: '',
@@ -609,8 +620,15 @@ const editorApp = createApp({
     // 加载星标样式
     this.loadStarredStyles();
 
+    // 加载「含 GIF」开关偏好
+    this.loadIncludeGif();
+
     // 加载用户偏好设置
     this.loadUserPreferences();
+
+    // 静态外壳交接：内容已经在 data() 里接过来了，这里补上光标位置，
+    // 等这次渲染真正 patch 到 DOM 上之后再做（$nextTick）
+    this.$nextTick(() => this.restoreShellSelection());
 
     // 加载文章历史记录
     this.loadArticleHistory();
@@ -635,8 +653,8 @@ const editorApp = createApp({
       quality: 0.85
     });
 
-    // 初始化 Turndown 服务（HTML 转 Markdown）
-    this.initTurndownService();
+    // Turndown（HTML 转 Markdown）改成按需加载：只有真的粘贴了富文本才需要它，
+    // 见 ensureTurndown() / handleSmartPaste()，这里不再预加载。
 
     // 初始化 markdown-it
     const md = window.markdownit({
@@ -667,12 +685,26 @@ const editorApp = createApp({
       }
     });
 
+    // 为块级元素注入源码行号（左右联动用）。注意不覆盖 fence/code_block，否则会丢掉代码高亮
+    const addSourceLine = (tokens, idx, options, env, slf) => {
+      const token = tokens[idx];
+      if (token.map && token.map.length) {
+        token.attrSet('data-source-line', String(token.map[0]));
+      }
+      return slf.renderToken(tokens, idx, options);
+    };
+    ['paragraph_open', 'heading_open', 'blockquote_open', 'bullet_list_open',
+      'ordered_list_open', 'table_open', 'hr'].forEach((rule) => {
+      md.renderer.rules[rule] = addSourceLine;
+    });
+
     this.patchMarkdownScanner(md);
     this.md = md;
 
     // 手动触发一次渲染（确保初始内容显示）
     this.$nextTick(() => {
       this.renderMarkdown();
+      this.initScrollSync();
     });
   },
 
@@ -737,6 +769,27 @@ const editorApp = createApp({
       }
     },
 
+    loadIncludeGif() {
+      try {
+        const saved = localStorage.getItem('includeGif');
+        if (saved !== null) {
+          this.includeGif = saved === 'true';
+        }
+      } catch (error) {
+        console.error('加载含 GIF 偏好失败:', error);
+      }
+    },
+
+    toggleIncludeGif() {
+      this.includeGif = !this.includeGif;
+      try {
+        localStorage.setItem('includeGif', String(this.includeGif));
+      } catch (error) {
+        console.error('保存含 GIF 偏好失败:', error);
+      }
+      this.showToast(this.includeGif ? '复制时将包含 GIF 动图' : '复制时 GIF 将替换为提示', 'success');
+    },
+
     // 加载用户偏好设置（样式和内容）
     loadUserPreferences() {
       try {
@@ -744,6 +797,12 @@ const editorApp = createApp({
         const savedStyle = localStorage.getItem('currentStyle');
         if (savedStyle && STYLES[savedStyle]) {
           this.currentStyle = savedStyle;
+        }
+
+        // 如果用户在 Vue 挂载前已经往静态外壳 textarea 里打了字（data() 里已经
+        // 接过来了），这里就不能再用 localStorage/默认示例覆盖掉——那才是真的丢字。
+        if (this.markdownInput && this.markdownInput.trim() !== '') {
+          return;
         }
 
         // 加载上次的内容
@@ -758,6 +817,31 @@ const editorApp = createApp({
         console.error('加载用户偏好失败:', error);
         // 加载失败时使用默认示例
         this.loadDefaultExample();
+      }
+    },
+
+    // 静态外壳交接的最后一步：把挂载前那个原生 textarea 的光标/选区位置，
+    // 复原到 Vue 渲染出的新 textarea 上，让用户感觉不到 DOM 被整体换了一次。
+    // 内容本身已经在 data() 里接过来了，这里只管「看起来没有跳一下」。
+    restoreShellSelection() {
+      // 注意：不能在这里再查 document.activeElement === window.__shellTextarea
+      // 来判断「挂载前是不是聚焦的」——Vue 替换 DOM 那个动作本身就会把
+      // activeElement 同步挪到 body，等这个方法跑到时已经查不出来了。
+      // 真正的判断结果是 data() 里、DOM 还没被替换之前存的 window.__shellHandoffInfo。
+      const info = window.__shellHandoffInfo;
+      if (!info) return;
+      const ta = this.$refs.editorTextarea;
+      if (!ta) return;
+      try {
+        if (info.wasFocused) {
+          ta.focus();
+        }
+        if (typeof info.selectionStart === 'number' && typeof info.selectionEnd === 'number') {
+          ta.setSelectionRange(info.selectionStart, info.selectionEnd);
+        }
+      } catch (e) {
+        // 拿不到选区就算了，内容已经保住了，光标位置不是硬要求
+        console.warn('恢复外壳光标位置失败:', e);
       }
     },
 
@@ -945,6 +1029,7 @@ const markdown = \`![图片](img://\${imageId})\`;
     async renderMarkdown() {
       if (!this.markdownInput.trim()) {
         this.renderedContent = '';
+        this.hasGif = false;
         return;
       }
 
@@ -967,6 +1052,231 @@ const markdown = \`![图片](img://\${imageId})\`;
       html = this.applyInlineStyles(html);
 
       this.renderedContent = html;
+
+      // 异步检测内容是否含 GIF（决定是否显示「含 GIF」开关），不阻塞渲染
+      this.detectHasGif();
+    },
+
+    // 检测当前内容是否含 GIF：URL 后缀 + IndexedDB mimeType（按 imageId 记忆，避免重复读库）
+    async detectHasGif() {
+      // URL 形式的 .gif 直接命中
+      if (/\.gif(\?|"|'|\)|\s|$)/i.test(this.markdownInput)) {
+        this.hasGif = true;
+        return;
+      }
+
+      if (!this.renderedContent || !this.imageStore) {
+        this.hasGif = false;
+        return;
+      }
+
+      this._gifIdCache = this._gifIdCache || {};
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(this.renderedContent, 'text/html');
+      const imgs = doc.querySelectorAll('img[data-image-id]');
+
+      let found = false;
+      for (const img of imgs) {
+        const id = img.getAttribute('data-image-id');
+        if (this._gifIdCache[id] === undefined) {
+          try {
+            const record = await withTimeout(
+              this.imageStore.getImageRecord(id),
+              3000,
+              'GIF 检测超时'
+            );
+            const mime = record ? (record.mimeType || (record.blob && record.blob.type) || '') : '';
+            this._gifIdCache[id] = mime === 'image/gif';
+          } catch (e) {
+            this._gifIdCache[id] = false;
+          }
+        }
+        if (this._gifIdCache[id]) { found = true; break; }
+      }
+      this.hasGif = found;
+    },
+
+    // ===== 左右联动：滚动同步 + 点击跳转 =====
+    initScrollSync() {
+      const ta = this.$refs.editorTextarea;
+      const pv = this.$refs.previewScroll;
+      if (!ta || !pv) return;
+
+      this._scrollSource = null;
+      this._syncLock = false;
+
+      // 跟踪用户主动触发滚动的区域（鼠标移入、滚轮、触控），彻底杜绝双向互扯
+      const setSourceEditor = () => { this._scrollSource = 'editor'; };
+      const setSourcePreview = () => { this._scrollSource = 'preview'; };
+
+      ta.addEventListener('mouseenter', setSourceEditor);
+      ta.addEventListener('wheel', setSourceEditor, { passive: true });
+      ta.addEventListener('touchstart', setSourceEditor, { passive: true });
+      // 键盘翻页/打字也会滚动编辑区；鼠标停在预览区时不能因此丢掉同步
+      ta.addEventListener('keydown', setSourceEditor);
+
+      pv.addEventListener('mouseenter', setSourcePreview);
+      pv.addEventListener('wheel', setSourcePreview, { passive: true });
+      pv.addEventListener('touchstart', setSourcePreview, { passive: true });
+
+      // scroll 同步：加锁并结合主动交互源判定，防止两侧互相触发死循环
+      ta.addEventListener('scroll', () => {
+        if (this._syncLock || this._scrollSource === 'preview') return;
+        this._syncLock = true;
+        this.syncPreviewToEditor();
+        requestAnimationFrame(() => { this._syncLock = false; });
+      }, { passive: true });
+
+      pv.addEventListener('scroll', () => {
+        if (this._syncLock || this._scrollSource === 'editor') return;
+        this._syncLock = true;
+        this.syncEditorToPreview();
+        requestAnimationFrame(() => { this._syncLock = false; });
+      }, { passive: true });
+
+      // 点击/移动光标 → 预览跳转
+      ta.addEventListener('click', () => this.jumpPreviewToCaret());
+      ta.addEventListener('keyup', (e) => {
+        if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+          this.jumpPreviewToCaret();
+        }
+      });
+      // 点击预览 → 编辑器跳转
+      pv.addEventListener('click', (e) => this.jumpEditorFromPreview(e));
+    },
+
+    // 预览中所有带源码行号的元素，按行号排序
+    sourceLineEls() {
+      const pv = this.$refs.previewScroll;
+      if (!pv) return [];
+      return Array.from(pv.querySelectorAll('[data-source-line]'))
+        .map((el) => ({ line: parseInt(el.getAttribute('data-source-line'), 10), el }))
+        .filter((o) => !isNaN(o.line))
+        .sort((a, b) => a.line - b.line);
+    },
+
+    totalSourceLines() {
+      return Math.max(1, (this.markdownInput.match(/\n/g) || []).length + 1);
+    },
+
+    // 元素相对滚动容器的顶部偏移
+    elTopInScroll(el, container) {
+      return el.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+    },
+
+    // 给定源码行号 → 预览容器目标 scrollTop（相邻锚点插值）
+    previewScrollForLine(line) {
+      const pv = this.$refs.previewScroll;
+      const els = this.sourceLineEls();
+      if (!els.length) return 0;
+      let lo = els[0];
+      let hi = null;
+      for (const o of els) {
+        if (o.line <= line) lo = o;
+        else { hi = o; break; }
+      }
+      const loTop = this.elTopInScroll(lo.el, pv);
+      if (!hi) return Math.max(0, loTop - 12);
+      const hiTop = this.elTopInScroll(hi.el, pv);
+      const frac = (line - lo.line) / Math.max(1, hi.line - lo.line);
+      return Math.max(0, loTop + frac * (hiTop - loTop) - 12);
+    },
+
+    syncPreviewToEditor() {
+      const ta = this.$refs.editorTextarea;
+      const pv = this.$refs.previewScroll;
+      const denom = ta.scrollHeight - ta.clientHeight;
+      const ratio = denom > 0 ? ta.scrollTop / denom : 0;
+      const topLine = ratio * this.totalSourceLines();
+      pv.scrollTop = this.previewScrollForLine(topLine);
+    },
+
+    syncEditorToPreview() {
+      const ta = this.$refs.editorTextarea;
+      const pv = this.$refs.previewScroll;
+      const els = this.sourceLineEls();
+      if (!els.length) return;
+
+      // 线性插值计算当前预览位置对应的源行号
+      let lo = els[0];
+      let hi = null;
+      const targetTop = pv.scrollTop + 12;
+      for (const o of els) {
+        const top = this.elTopInScroll(o.el, pv);
+        if (top <= targetTop) {
+          lo = o;
+        } else {
+          hi = o;
+          break;
+        }
+      }
+
+      let line = lo.line;
+      if (hi) {
+        const loTop = this.elTopInScroll(lo.el, pv);
+        const hiTop = this.elTopInScroll(hi.el, pv);
+        const range = hiTop - loTop;
+        const frac = range > 0 ? Math.min(1, Math.max(0, (targetTop - loTop) / range)) : 0;
+        line = lo.line + frac * (hi.line - lo.line);
+      }
+
+      const denom = ta.scrollHeight - ta.clientHeight;
+      ta.scrollTop = (line / this.totalSourceLines()) * denom;
+    },
+
+    caretSourceLine() {
+      const ta = this.$refs.editorTextarea;
+      const pos = ta.selectionStart || 0;
+      return (this.markdownInput.slice(0, pos).match(/\n/g) || []).length;
+    },
+
+    lineStartOffset(line) {
+      const lines = this.markdownInput.split('\n');
+      let off = 0;
+      for (let i = 0; i < line && i < lines.length; i++) off += lines[i].length + 1;
+      return off;
+    },
+
+    jumpPreviewToCaret() {
+      const pv = this.$refs.previewScroll;
+      this._scrollSource = 'editor';
+      if (!pv) return;
+      const line = this.caretSourceLine();
+      this._syncLock = true;
+      pv.scrollTo({ top: this.previewScrollForLine(line), behavior: 'smooth' });
+      clearTimeout(this._syncUnlock);
+      this._syncUnlock = setTimeout(() => { this._syncLock = false; }, 260);
+      // 高亮对应块
+      const els = this.sourceLineEls();
+      let match = els.length ? els[0] : null;
+      for (const o of els) {
+        if (o.line <= line) match = o;
+        else break;
+      }
+      if (match) this.flashSourceEl(match.el);
+    },
+
+    jumpEditorFromPreview(e) {
+      const node = e.target.closest('[data-source-line]');
+      if (!node) return;
+      const line = parseInt(node.getAttribute('data-source-line'), 10);
+      if (isNaN(line)) return;
+      const ta = this.$refs.editorTextarea;
+      this._scrollSource = 'preview';
+      const offset = this.lineStartOffset(line);
+      this._syncLock = true;
+      ta.focus();
+      ta.setSelectionRange(offset, offset);
+      const denom = ta.scrollHeight - ta.clientHeight;
+      ta.scrollTop = (line / this.totalSourceLines()) * denom;
+      clearTimeout(this._syncUnlock);
+      this._syncUnlock = setTimeout(() => { this._syncLock = false; }, 260);
+      this.flashSourceEl(node);
+    },
+
+    flashSourceEl(el) {
+      el.classList.add('source-flash');
+      setTimeout(() => el.classList.remove('source-flash'), 800);
     },
 
     preprocessMarkdown(content) {
@@ -983,11 +1293,6 @@ const markdown = \`![图片](img://\${imageId})\`;
       content = content.replace(/\*\*\s+\*\*/g, ' ');
       // 处理 **** 或更多连续星号（通常是格式错误）-> 移除
       content = content.replace(/\*{4,}/g, '');
-      // 处理 word** 或 **word 紧贴标点的情况（中文标点）
-      // 在中文右标点前的 ** 后添加零宽空格，帮助解析
-      content = content.replace(/\*\*([）」』》〉】〕〗］｝"'。，、；：？！])/g, '**\u200B$1');
-      // 在中文左标点后的 ** 前添加零宽空格
-      content = content.replace(/([（「『《〈【〔〖［｛"'])\*\*/g, '$1\u200B**');
       // 同样处理下划线格式
       content = content.replace(/__\s+__/g, ' ');
       content = content.replace(/_{4,}/g, '');
@@ -1126,6 +1431,14 @@ const markdown = \`![图片](img://\${imageId})\`;
           node.setAttribute('style', sanitizedStyle + '; ' + override);
         });
       });
+
+      // 修复首行顶部多余空隙：首个块级元素的上外边距与容器 padding 不折叠，
+      // 会让正文像凭空多了一行空行（晚点等大 margin 标题尤其明显）。这里把首元素上边距归零。
+      const firstBlock = doc.body.firstElementChild;
+      if (firstBlock) {
+        const fs = firstBlock.getAttribute('style') || '';
+        firstBlock.setAttribute('style', fs + '; margin-top: 0 !important;');
+      }
 
       const container = doc.createElement('div');
       container.setAttribute('style', style.container);
@@ -1333,6 +1646,47 @@ const markdown = \`![图片](img://\${imageId})\`;
       });
     },
 
+    /**
+     * 扁平化列表项，兼容公众号后台粘贴限制。
+     * 仅拆解直接归属当前 <li> 的 <p> 包裹层并折叠非 <pre> 换行，
+     * 保留 strong/em/code/a/span 等全部内联样式，避免清空富文本结构或破坏代码块与嵌套列表。
+     */
+    flattenListItems(doc) {
+      const normalizeWhitespace = (node) => {
+        for (let child = node.firstChild; child; child = child.nextSibling) {
+          if (child.nodeType === Node.TEXT_NODE) {
+            child.nodeValue = child.nodeValue.replace(/\r?\n/g, ' ').replace(/\s{2,}/g, ' ');
+          } else if (child.nodeType === Node.ELEMENT_NODE && !/^(PRE|UL|OL)$/i.test(child.tagName)) {
+            normalizeWhitespace(child);
+          }
+        }
+      };
+
+      const trimBoundaryText = (li, edgeProp, pattern) => {
+        const edge = li[edgeProp];
+        if (!edge || edge.nodeType !== Node.TEXT_NODE) return;
+        edge.nodeValue = edge.nodeValue.replace(pattern, '');
+        if (!edge.nodeValue) li.removeChild(edge);
+      };
+
+      Array.from(doc.querySelectorAll('li')).reverse().forEach(li => {
+        Array.from(li.querySelectorAll('p')).forEach(p => {
+          if (p.closest('li') !== li) return;
+          const prev = p.previousSibling;
+          if (prev && !(prev.nodeType === Node.TEXT_NODE && !prev.nodeValue.trim())) {
+            p.parentNode.insertBefore(doc.createTextNode(' '), p);
+          }
+          const frag = doc.createDocumentFragment();
+          while (p.firstChild) frag.appendChild(p.firstChild);
+          p.parentNode.replaceChild(frag, p);
+        });
+
+        normalizeWhitespace(li);
+        trimBoundaryText(li, 'firstChild', /^\s+/);
+        trimBoundaryText(li, 'lastChild', /\s+$/);
+      });
+    },
+
     convertToTable(doc, grid, columns) {
       // 获取所有图片包装器
       const imgWrappers = Array.from(grid.children);
@@ -1445,9 +1799,11 @@ const markdown = \`![图片](img://\${imageId})\`;
         return;
       }
 
+      // doc 声明在 try 外：catch 里的降级复制要用到它（声明在 try 内时 catch 会抛 ReferenceError，#13）
+      let doc = null;
       try {
         const parser = new DOMParser();
-        const doc = parser.parseFromString(this.renderedContent, 'text/html');
+        doc = parser.parseFromString(this.renderedContent, 'text/html');
 
         // 将图片网格转换为 table 布局（公众号兼容）
         this.convertGridToTable(doc);
@@ -1464,9 +1820,9 @@ const markdown = \`![图片](img://\${imageId})\`;
 
           for (const img of Array.from(images)) {
             try {
-              // 检测 GIF：跳过并替换为提示信息
+              // 检测 GIF：开关关闭时跳过并替换为提示信息；开启时正常转 base64 保留动画
               const isGif = await this.isGifImage(img);
-              if (isGif) {
+              if (isGif && !this.includeGif) {
                 gifCount++;
                 const placeholder = doc.createElement('p');
                 placeholder.setAttribute('style',
@@ -1579,16 +1935,8 @@ const markdown = \`![图片](img://\${imageId})\`;
           }
         });
 
-        // 列表项扁平化
-        const listItems = doc.querySelectorAll('li');
-        listItems.forEach(li => {
-          let text = li.textContent || li.innerText;
-          text = text.replace(/\n/g, ' ').replace(/\r/g, ' ').replace(/\s+/g, ' ').trim();
-          li.innerHTML = '';
-          li.textContent = text;
-          const currentStyle = li.getAttribute('style') || '';
-          li.setAttribute('style', currentStyle);
-        });
+        // 列表项扁平化（保留加粗/斜体/行内代码/链接等内联样式）
+        this.flattenListItems(doc);
 
         // 深色模式适配：调整引用块样式，使用透明黑色让微信自动转换
         const blockquotes = doc.querySelectorAll('blockquote');
@@ -1630,6 +1978,7 @@ const markdown = \`![图片](img://\${imageId})\`;
 
           // 自动保存到历史记录
           this.saveToHistory();
+          this.trackCopy('wechat');
 
           setTimeout(() => {
             this.copySuccess = false;
@@ -1680,6 +2029,7 @@ const markdown = \`![图片](img://\${imageId})\`;
           this.copyXSuccess = true;
           this.showToast('已复制 X Articles 格式', 'success');
           this.saveToHistory();
+          this.trackCopy('x');
 
           setTimeout(() => {
             this.copyXSuccess = false;
@@ -1724,6 +2074,7 @@ const markdown = \`![图片](img://\${imageId})\`;
           this.copyXSuccess = true;
           this.showToast('已复制 X Articles 格式（降级模式）', 'success');
           this.saveToHistory();
+          this.trackCopy('x');
           setTimeout(() => { this.copyXSuccess = false; }, 2000);
         } else {
           this.showToast('复制失败', 'error');
@@ -1876,6 +2227,10 @@ const markdown = \`![图片](img://\${imageId})\`;
 
     // 复制时压缩大图（>1MB 二次压缩）
     async compressForClipboard(blob, mimeType) {
+      // GIF 不走 JPEG 二次压缩，否则会被压成静态首帧、丢失动画
+      if (mimeType === 'image/gif' || blob.type === 'image/gif') {
+        return blob;
+      }
       if (blob.size > 1024 * 1024) {
         try {
           return await this.recompressForClipboard(blob);
@@ -1953,6 +2308,7 @@ const markdown = \`![图片](img://\${imageId})\`;
           this.copySuccess = true;
           this.showToast('复制成功（降级模式）', 'success');
           this.saveToHistory();
+          this.trackCopy('wechat');
           setTimeout(() => { this.copySuccess = false; }, 2000);
         } else {
           this.showToast('复制失败', 'error');
@@ -2151,14 +2507,17 @@ const markdown = \`![图片](img://\${imageId})\`;
           }
         }
 
-        // 修复 * 标记：CJK 标点（如中文逗号、句号）不应阻止加粗闭合
-        // 例如 **提示词妙招，** 中的 "，" 是 CJK 标点，不应视为 ASCII 标点
+        // 修复 * 标记：只要一侧为中文字符或中文标点（含 “ ” ‘ ’ （ ） ， 。 ！ ？ 等），
+        // 且非空白侧，即可正常作为加粗/斜体开闭边界（解决 **“中文”** 与 “**80%**” 解析失败问题）
         if (marker === 0x2A /* * */) {
-          if (isLastPunctChar && isCjkPunctuation(lastChar) && !utils.isMdAsciiPunct(lastChar)) {
-            isLastPunctChar = false;
-          }
-          if (isNextPunctChar && isCjkPunctuation(nextChar) && !utils.isMdAsciiPunct(nextChar)) {
-            isNextPunctChar = false;
+          const hasCjkContext =
+            isCjkLetter(lastChar) ||
+            isCjkPunctuation(lastChar) ||
+            isCjkLetter(nextChar) ||
+            isCjkPunctuation(nextChar);
+          if (hasCjkContext) {
+            if (!isNextWhiteSpace) isNextPunctChar = false;
+            if (!isLastWhiteSpace) isLastPunctChar = false;
           }
         }
 
@@ -2203,6 +2562,47 @@ const markdown = \`![图片](img://\${imageId})\`;
 
         return fallbackSet.has(charCode);
       };
+    },
+
+    // 按 src 懒加载一个 <script>，同一个 src 并发/重复调用只会真正加载一次
+    loadScriptOnce(src) {
+      if (!this._loadedScripts) this._loadedScripts = {};
+      if (this._loadedScripts[src]) return this._loadedScripts[src];
+      this._loadedScripts[src] = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = src;
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error('加载脚本失败: ' + src));
+        document.head.appendChild(script);
+      });
+      return this._loadedScripts[src];
+    },
+
+    // 确保 Turndown 已加载并初始化好——用到时才加载（首次粘贴富文本时才触发）
+    async ensureTurndown() {
+      if (this.turndownService) return true;
+      if (typeof TurndownService === 'undefined') {
+        try {
+          await this.loadScriptOnce('vendor/turndown.js');
+        } catch (e) {
+          console.warn('按需加载 turndown 失败:', e);
+          return false;
+        }
+      }
+      this.initTurndownService();
+      return !!this.turndownService;
+    },
+
+    // 确保 html2canvas 已加载——用到时才加载（首次生成小红书图片时才触发）
+    async ensureHtml2Canvas() {
+      if (typeof html2canvas !== 'undefined') return true;
+      try {
+        await this.loadScriptOnce('vendor/html2canvas.min.js');
+      } catch (e) {
+        console.warn('按需加载 html2canvas 失败:', e);
+        return false;
+      }
+      return typeof html2canvas !== 'undefined';
     },
 
     // 初始化 Turndown 服务
@@ -2334,6 +2734,11 @@ const markdown = \`![图片](img://\${imageId})\`;
         this.showToast('⚠️ 请尝试：截图工具 / 浏览器复制 / 拖拽文件', 'error');
         event.preventDefault();
         return; // 不插入占位符文本
+      }
+
+      // 有富文本 HTML 才需要 turndown，按需加载（不是每次粘贴都加载）
+      if (htmlData && htmlData.trim() !== '') {
+        await this.ensureTurndown();
       }
 
       if (DEBUG) {
@@ -2636,8 +3041,10 @@ const markdown = \`![图片](img://\${imageId})\`;
         return;
       }
 
-      if (typeof html2canvas === 'undefined') {
-        this.showToast('html2canvas 库未加载', 'error');
+      // html2canvas 按需加载：只有真的要生成小红书图片才拉这个库
+      const html2canvasReady = await this.ensureHtml2Canvas();
+      if (!html2canvasReady) {
+        this.showToast('html2canvas 库加载失败', 'error');
         return;
       }
 
@@ -3084,6 +3491,11 @@ const markdown = \`![图片](img://\${imageId})\`;
     },
 
     // 保存当前文章到历史记录
+    // 埋点：复制成功是用户来排版器的目的。target = wechat / x，style = 当前主题。口径见 gefei-seo-skill/analytics/埋点与分析方案.md
+    trackCopy(target) {
+      try { window.gtag && window.gtag('event', 'copy_output', { tool: target, style: this.currentStyle }); } catch (e) {}
+    },
+
     saveToHistory() {
       const content = this.markdownInput;
       if (!content || !content.trim()) {
@@ -3255,5 +3667,21 @@ const markdown = \`![图片](img://\${imageId})\`;
     }
   }
 });
+
+// 静态外壳交接，第二部分：wasFocused/光标位置必须在这里、紧贴 mount() 调用前
+// 同步读出来，不能挪到 data() 里读。踩过的坑：Vue 的 mount() 内部会先把
+// #app 容器现有的子节点清空/替换掉，这一步在 createApp(options) 的 data()
+// 真正被调用之前就发生了——等 data() 跑到时 document.activeElement 早就被
+// 挪到 body 了，永远读到「没聚焦」。textarea.value 这种表单状态即使节点被摘出
+// DOM 也还留在内存里（data() 里读 shellValue 那部分不受影响，只有
+// document.activeElement 这种依赖节点仍在文档树里的状态，必须提前到这里读）。
+if (window.__shellTextarea) {
+  const shell = window.__shellTextarea;
+  window.__shellHandoffInfo = {
+    wasFocused: document.activeElement === shell,
+    selectionStart: shell.selectionStart,
+    selectionEnd: shell.selectionEnd,
+  };
+}
 
 editorApp.mount('#app');
