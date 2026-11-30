@@ -100,7 +100,9 @@
     gtag('js', new Date());
 
     // 只统计正式域名：别人部署的克隆版和本地开发不往这里发数据
-    if (['editor.huasheng.ai', 'editor.benx.ai'].includes(location.hostname)) gtag('config', 'G-5FTJSWC1Z5');
+    if (location.hostname === 'editor.huasheng.ai') gtag('config', 'G-5FTJSWC1Z5');
+    // fork：editor.benx.ai 统计到 Ben 自己的 GA4（benx.ai property 500338193）
+    if (location.hostname === 'editor.benx.ai') gtag('config', 'G-PZSE6NZKV6');
   </script>
 
   <!-- Favicon -->
