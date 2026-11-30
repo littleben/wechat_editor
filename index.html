@@ -21,20 +21,20 @@
   <link rel="mask-icon" href="favicon.svg" color="#0066FF">
 
   <!-- Markdown 渲染库 -->
-  <script src="https://cdn.jsdelivr.net/npm/markdown-it@14.0.0/dist/markdown-it.min.js"></script>
+  <script src="vendor/markdown-it.min.js"></script>
 
   <!-- 代码高亮库 -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/atom-one-dark.min.css">
-  <script src="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/es/highlight.min.js"></script>
+  <link rel="stylesheet" href="vendor/atom-one-dark.min.css">
+  <script src="vendor/highlight.min.js"></script>
 
   <!-- Turndown - HTML 转 Markdown 库 -->
-  <script src="https://cdn.jsdelivr.net/npm/turndown@7.2.0/dist/turndown.js"></script>
+  <script src="vendor/turndown.js"></script>
 
   <!-- Vue.js -->
-  <script src="https://cdn.jsdelivr.net/npm/vue@3.4.15/dist/vue.global.prod.js"></script>
+  <script src="vendor/vue.global.prod.js"></script>
 
   <!-- html2canvas - 用于生成小红书图片 -->
-  <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
+  <script src="vendor/html2canvas.min.js"></script>
 
   <style>
     :root {
@@ -185,6 +185,63 @@
       background: #0052cc;
       border-color: #0052cc;
       color: #fff;
+    }
+
+    /* Vibe Writing 原生横幅 */
+    .vw-banner {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 5px 6px 5px 12px;
+      border: 1px solid var(--color-border);
+      border-radius: 999px;
+      background: linear-gradient(90deg, #F5F9FF 0%, #FFFFFF 100%);
+      text-decoration: none;
+      color: var(--color-primary);
+      font-size: 13px;
+      line-height: 1.3;
+      transition: border-color 120ms, box-shadow 120ms;
+      max-width: 520px;
+    }
+    .vw-banner:hover {
+      border-color: var(--color-accent);
+      box-shadow: 0 2px 10px rgba(0, 102, 255, 0.10);
+    }
+    .vw-banner-tag {
+      flex-shrink: 0;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--color-accent);
+      background: rgba(0, 102, 255, 0.08);
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+    .vw-banner-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--color-secondary);
+    }
+    .vw-banner-text strong {
+      color: var(--color-primary);
+      font-weight: 600;
+    }
+    .vw-banner-cta {
+      flex-shrink: 0;
+      font-size: 12px;
+      font-weight: 600;
+      color: #fff;
+      background: var(--color-accent);
+      padding: 4px 10px;
+      border-radius: 999px;
+    }
+    @media (max-width: 1024px) {
+      .vw-banner-desc { display: none; }
+    }
+    @media (max-width: 768px) {
+      .vw-banner { font-size: 12px; gap: 6px; padding: 3px 4px 3px 8px; }
+      .vw-banner-tag { display: none; }
+      .vw-banner-cta { font-size: 11px; padding: 3px 8px; }
     }
 
     /* 样式选择区 - 横向滚动 */
@@ -1567,6 +1624,15 @@
       </div>
       <div class="header-actions">
         <nav class="header-links">
+          <a class="vw-banner"
+             href="https://vibewriting.pro/?utm_source=editor.benx.ai&utm_medium=referral&utm_campaign=native_banner"
+             target="_blank"
+             rel="noopener"
+             onclick="typeof gtag==='function'&&gtag('event','vibewriting_banner_click',{placement:'header'})">
+            <span class="vw-banner-tag">AI 写作</span>
+            <span class="vw-banner-text"><strong>Vibe Writing</strong><span class="vw-banner-desc">：AI 写稿 · 去 AI 味 · 一键进公众号草稿箱</span></span>
+            <span class="vw-banner-cta">免费试写 →</span>
+          </a>
         </nav>
         <a href="https://github.com/littleben/wechat_editor"
            target="_blank"
